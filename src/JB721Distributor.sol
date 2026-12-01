@@ -771,10 +771,10 @@ contract JB721Distributor is JBDistributor, IJB721Distributor {
     }
 
     /// @notice Checks if the given token was burned.
-    /// @dev Only the standard `ERC721NonexistentToken` error counts as burned. Any other revert, including the empty
-    /// return data an out-of-gas call leaves behind, propagates: forfeiture recycles a token's unclaimed rewards to
-    /// everyone else, so whether a live token counts as burned must not depend on the gas the caller chose. A typed
-    /// error is a return value; a bare revert is not.
+    /// @dev Requires ERC-6093 compliant hooks: only `ERC721NonexistentToken(tokenId)` matching the queried `tokenId`
+    /// counts as burned. Any other revert, including the empty return data an out-of-gas call leaves behind,
+    /// propagates: forfeiture recycles a token's unclaimed rewards to everyone else, so whether a live token counts as
+    /// burned must not depend on the gas the caller chose. A typed error is a return value; a bare revert is not.
     /// @param hook The hook the token belongs to.
     /// @param tokenId The tokenId to check.
     /// @return tokenWasBurned True if the token was burned.
@@ -782,7 +782,9 @@ contract JB721Distributor is JBDistributor, IJB721Distributor {
         try IERC721(hook).ownerOf(tokenId) returns (address) {
             return false;
         } catch (bytes memory reason) {
-            if (reason.length == 36 && bytes4(reason) == IERC721Errors.ERC721NonexistentToken.selector) return true;
+            if (keccak256(reason) == keccak256(abi.encodeWithSelector(IERC721Errors.ERC721NonexistentToken.selector, tokenId))) {
+                return true;
+            }
             // solhint-disable-next-line no-inline-assembly
             assembly ("memory-safe") {
                 revert(add(reason, 32), mload(reason))
@@ -903,13 +905,13 @@ contract JB721Distributor is JBDistributor, IJB721Distributor {
     //*********************************************************************//
 
     /// @notice Returns the token owner at the round snapshot block.
-    /// @dev Returns zero if the hook has no checkpoint module, the module does not support historical ownership, the
-    /// call fails, or the token was not owned at `snapshotBlock`. Treating all of these as ineligible prevents late
-    /// mints and current-owner transfers from claiming rewards for a snapshot they did not participate in.
+    /// @dev Fails closed by calling `ownerOfAt` directly so gas starvation cannot turn a live snapshot owner into
+    /// `address(0)` and permanently advance `nextClaimRoundOf` past unclaimed rewards. Returns zero only when the
+    /// checkpoint module itself reports no owner at `snapshotBlock`.
     /// @param hook The 721 hook whose checkpoint module is queried.
     /// @param tokenId The token ID to query.
     /// @param snapshotBlock The round snapshot block to prove ownership at.
-    /// @return owner The historical token owner, or zero if ownership cannot be proven.
+    /// @return owner The historical token owner, or zero if the token was not owned at `snapshotBlock`.
     function _snapshotOwnerOf(
         address hook,
         uint256 tokenId,
@@ -922,12 +924,7 @@ contract JB721Distributor is JBDistributor, IJB721Distributor {
         // The 721 hook owns the checkpoint module; the distributor only trusts that module's historical proof.
         IJB721Checkpoints checkpoints = IJB721TiersHook(hook).checkpoints();
 
-        // Use staticcall so older hooks without `ownerOfAt` fail closed instead of reverting the whole distribution.
-        (bool success, bytes memory data) =
-            address(checkpoints).staticcall(abi.encodeCall(IJB721Checkpoints.ownerOfAt, (tokenId, snapshotBlock)));
-        if (!success || data.length < 32) return address(0);
-
-        // A zero owner means the token was not owned at the snapshot block and is not eligible this round.
-        owner = abi.decode(data, (address));
+        // Call directly so reverts and out-of-gas failures propagate instead of silently zeroing out eligibility.
+        return checkpoints.ownerOfAt({tokenId: tokenId, blockNumber: snapshotBlock});
     }
 }
